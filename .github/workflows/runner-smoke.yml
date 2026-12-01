@@ -1,0 +1,21 @@
+name: Synthetic reviewer runner smoke
+on:
+  push:
+    branches:
+      - agent/orchestrator/pr-agent-evaluation
+    paths:
+      - .github/workflows/runner-smoke.yml
+permissions: {}
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify runner resources
+        run: |
+          set -euo pipefail
+          nproc
+          free -m
+          df -h /
+          docker --version
+          python3 --version

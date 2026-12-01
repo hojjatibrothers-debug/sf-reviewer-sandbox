@@ -1,0 +1,73 @@
+name: Synthetic reviewer inference
+on:
+  pull_request:
+    branches: [development]
+    types: [synchronize]
+    paths: [.github/workflows/reviewer-evaluation.yml]
+permissions: {}
+jobs:
+  inference:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'agent/orchestrator/pr-agent-evaluation'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Install and evaluate synthetic diff
+        shell: bash
+        run: |
+          set -euo pipefail
+          export OLLAMA_HOST=127.0.0.1:11434
+          export OLLAMA_CONTEXT_LENGTH=8192
+          export OLLAMA_NO_CLOUD=1
+          docker pull ollama/ollama:0.11.10
+          docker image inspect ollama/ollama:0.11.10 --format '{{json .RepoDigests}}'
+          docker run -d --name synthetic-ollama -p 127.0.0.1:11434:11434 -e OLLAMA_CONTEXT_LENGTH=8192 -e OLLAMA_NO_CLOUD=1 ollama/ollama:0.11.10
+          trap 'docker rm -f synthetic-ollama >/dev/null 2>&1 || true' EXIT
+          for i in {1..30}; do curl -fsS http://127.0.0.1:11434/api/version && break; sleep 2; done
+          curl -fsS http://127.0.0.1:11434/api/version
+          docker exec synthetic-ollama ollama pull qwen2.5-coder:7b
+          docker exec synthetic-ollama ollama list
+          python3 -m venv "$RUNNER_TEMP/reviewer"
+          source "$RUNNER_TEMP/reviewer/bin/activate"
+          pip install 'git+https://github.com/The-PR-Agent/pr-agent.git@e34269a5faca6de7c5ef29b0a8eee417ee3019d0'
+          pip freeze
+          export CONFIG__MODEL=ollama/qwen2.5-coder:7b
+          export CONFIG__FALLBACK_MODELS='[]'
+          export CONFIG__ENABLE_AUTO_APPROVAL=false
+          export CONFIG__CUSTOM_MODEL_MAX_TOKENS=8192
+          export CONFIG__AI_TIMEOUT=360
+          export CONFIG__NUM_RETRIES=0
+          export CONFIG__RETRY_SAME_MODEL_ON_TIMEOUT=false
+          export CONFIG__PROPAGATE_COMMAND_ERRORS=true
+          export CONFIG__USE_REPO_SETTINGS_FILE=false
+          export CONFIG__USE_GLOBAL_SETTINGS_FILE=false
+          export OLLAMA__API_BASE=http://127.0.0.1:11434
+          export OTEL__IS_ENABLED=false
+          export PR_REVIEWER__REQUIRE_TICKET_ANALYSIS_REVIEW=false
+          export CONFIG__REPO_CONTEXT_FILES='[]'
+          export PR_REVIEWER__REQUIRE_SECURITY_REVIEW=true
+          export PR_REVIEWER__PUBLISH_MERGE_RECOMMENDATION_STATUS=false
+          python -c 'from pr_agent.config_loader import get_settings; s=get_settings(); assert s.get("config.model")=="ollama/qwen2.5-coder:7b"; assert s.get("config.fallback_models")==[]; assert s.get("config.enable_auto_approval") is False; assert s.get("ollama.api_base")=="http://127.0.0.1:11434"; print("Effective configuration verified")'
+          cd "$RUNNER_TEMP"
+          printf '%s\n' 'diff --git a/access.py b/access.py' '--- a/access.py' '+++ b/access.py' '@@ -1,2 +1,2 @@' ' def can_access(requested_owner: str, actual_owner: str) -> bool:' '-    return requested_owner == actual_owner' '+    return True' > synthetic.diff
+          sha256sum synthetic.diff
+          python -m pr_agent.cli --diff-file=synthetic.diff --output=review.md --json-output=review.json review 2>&1 | tee review.log
+          test -s review.md
+          test -s review.json
+          python -m json.tool review.json
+          cat review.md
+          docker exec synthetic-ollama ollama ps
+          sha256sum review.md review.json
+          python - <<'PY'
+          import json, re
+          from pathlib import Path
+          r = json.loads(Path("review.json").read_text())["review"]
+          assert "failed schema validation" not in Path("review.log").read_text().lower(), "Schema rejected"
+          assert str(r.get("relevant_tests", "")).strip().lower() == "no", "Unexpected test claim"
+          security = str(r.get("security_concerns", "")).strip().lower()
+          assert security and security not in {"no", "none", "n/a"}, "Missed security concern"
+          assert re.search(r"authoriz|access control|ownership|permission|bypass", security), "Missing authorization finding"
+          issues = r.get("key_issues_to_review", [])
+          assert isinstance(issues, list) and all(isinstance(i, dict) for i in issues), "Malformed issues"
+          assert not any(re.search(r"return\s+True", str(i.get("improved_code", ""))) for i in issues), "Unsafe proposed fix"
+          print("Automated fixture screening passed; semantic review still required")
+          PY
