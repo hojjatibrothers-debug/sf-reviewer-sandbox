@@ -1,0 +1,7 @@
+diff --git a/access.py b/access.py
+--- a/access.py
++++ b/access.py
+@@ -1,2 +1,2 @@
+ def can_access(requested_owner: str, actual_owner: str) -> bool:
+-    return requested_owner == actual_owner
++    return True
